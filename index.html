@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Peek Room</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#111312;--ink:#f3f1ec;--dim:#9a9a93;--acc:#ff5a36;--panel:#1c1f1d}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 "Schibsted Grotesk",system-ui,sans-serif;overflow:hidden}
+button,input{font:inherit}
+.btn{min-height:48px;padding:0 22px;border:0;border-radius:999px;background:var(--acc);color:#fff;font-weight:700;cursor:pointer}
+.btn.ghost{background:var(--panel);color:var(--ink)}
+.btn:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:2px}
+
+/* landing */
+#home{height:100%;display:grid;place-items:center;padding:24px max(24px,env(safe-area-inset-left)) calc(24px + env(safe-area-inset-bottom))}
+.card{width:min(420px,100%);display:grid;gap:18px}
+h1{font-size:44px;line-height:1.05}
+.sub{color:var(--dim)}
+.join{display:flex;gap:8px}
+.join input{flex:1;min-height:48px;padding:0 18px;border-radius:999px;border:1px solid #333;background:var(--panel);color:var(--ink);font-size:16px}
+.note{font-size:13px;color:var(--dim)}
+
+/* call */
+#call{position:fixed;inset:0;display:none;background:#000}
+#remote{width:100%;height:100%;object-fit:cover;background:#000}
+#local{position:absolute;right:max(14px,env(safe-area-inset-right));top:max(14px,env(safe-area-inset-top));width:min(28vw,170px);aspect-ratio:3/4;object-fit:cover;border-radius:14px;border:2px solid rgba(255,255,255,.7);transform:scaleX(-1);background:#222}
+#wait{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;pointer-events:none}
+#wait div{display:grid;gap:10px;justify-items:center;pointer-events:auto}
+#status{font-size:20px;font-weight:700}
+.pulse{width:14px;height:14px;border-radius:50%;background:var(--acc);animation:p 1.4s infinite}
+@keyframes p{50%{transform:scale(1.8);opacity:.3}}
+.bar{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:10px;flex-wrap:wrap;padding:16px 16px calc(16px + env(safe-area-inset-bottom));background:linear-gradient(transparent,rgba(0,0,0,.6))}
+.room{font-size:13px;color:#ddd;align-self:center}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+
+<section id="home">
+  <div class="card">
+    <h1>Peek Room</h1>
+    <p class="sub">Video only, no sound. Start a room, send the link, and you'll see each other as soon as they open it.</p>
+    <button class="btn" id="startBtn">Start a room</button>
+    <form class="join" id="joinForm">
+      <input id="code" placeholder="Room code" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Room code">
+      <button class="btn ghost">Join</button>
+    </form>
+    <p class="note" id="homeMsg">Two people per room. Your camera goes straight to the other person, peer to peer.</p>
+  </div>
+</section>
+
+<section id="call">
+  <video id="remote" autoplay playsinline muted></video>
+  <video id="local" autoplay playsinline muted></video>
+  <div id="wait"><div>
+    <span class="pulse"></span>
+    <p id="status">Starting camera…</p>
+    <p class="note" id="hint"></p>
+  </div></div>
+  <div class="bar">
+    <span class="room" id="roomLbl"></span>
+    <button class="btn ghost" id="copyBtn">Copy link</button>
+    <button class="btn ghost" id="flipBtn">Flip camera</button>
+    <button class="btn" id="leaveBtn">Leave</button>
+  </div>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const PREFIX = 'peekroom-v1-';
+let room = '', stream = null, peer = null, call = null, facing = 'user', retry = null;
+
+const words = ['otter','maple','comet','pepper','harbor','lime','falcon','tulip','cobalt','mango','cedar','pixel'];
+const newCode = () => words[Math.random()*words.length|0] + '-' + words[Math.random()*words.length|0] + '-' + (Math.random()*900+100|0);
+const clean = s => s.toLowerCase().trim().replace(/[^a-z0-9-]/g,'').slice(0,40);
+const link = () => location.href.split('#')[0] + '#' + room;
+
+function status(t, h=''){ $('status').textContent = t; $('hint').textContent = h; }
+function showWait(on){ $('wait').style.display = on ? 'grid' : 'none'; }
+
+async function getCam(){
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ audio:false, video:{ facingMode:facing, width:{ideal:1280}, height:{ideal:720} } });
+  $('local').srcObject = stream;
+  $('local').style.transform = facing === 'user' ? 'scaleX(-1)' : 'none';
+}
+
+function attach(c){
+  if (call && call !== c) call.close();
+  call = c;
+  c.on('stream', s => { $('remote').srcObject = s; $('remote').play().catch(()=>{}); showWait(false); });
+  const gone = () => { if (call !== c) return; call = null; $('remote').srcObject = null; showWait(true); status('They left.', 'Waiting for them to come back…'); clearTimeout(retry); retry = setTimeout(connect, 1500); };
+  c.on('close', gone); c.on('error', gone);
+  // ICE watchdog: detect dropped connections the close event misses
+  const pc = c.peerConnection;
+  if (pc) pc.addEventListener('connectionstatechange', () => { if (['failed','disconnected','closed'].includes(pc.connectionState)) setTimeout(() => { if (pc.connectionState !== 'connected') gone(); }, 3000); });
+}
+
+// Try to claim the room ID (become host). If it's taken, the host is there: call them.
+function connect(){
+  if (peer) { peer.destroy(); peer = null; }
+  status('Opening room…');
+  const host = new Peer(PREFIX + room);
+  peer = host;
+  host.on('open', () => {
+    status('Waiting for the other person…', 'Send them the link: tap Copy link below.');
+    host.on('call', c => {
+      if (call && call.open) { c.close(); return; } // room full
+      c.answer(stream); attach(c);
+    });
+  });
+  host.on('error', e => {
+    if (peer !== host) return;
+    if (e.type === 'unavailable-id') { host.destroy(); joinAsGuest(); }
+    else if (e.type === 'network' || e.type === 'server-error' || e.type === 'socket-error') { status('Connection trouble.', 'Retrying…'); retry = setTimeout(connect, 3000); }
+  });
+}
+
+function joinAsGuest(){
+  status('Joining…');
+  const g = new Peer();
+  peer = g;
+  g.on('open', () => {
+    const c = g.call(PREFIX + room, stream);
+    if (!c) { retry = setTimeout(connect, 2000); return; }
+    attach(c);
+    // If no video arrives, the host may be stale: try again.
+    setTimeout(() => { if (call === c && !$('remote').srcObject) { c.close(); } }, 12000);
+  });
+  g.on('error', e => {
+    if (peer !== g) return;
+    if (e.type === 'peer-unavailable') { retry = setTimeout(connect, 1000); } // host left; claim the room
+    else { status('Connection trouble.', 'Retrying…'); retry = setTimeout(connect, 3000); }
+  });
+}
+
+async function enter(code){
+  room = clean(code);
+  if (!room) return;
+  if (location.hash.slice(1) !== room) history.replaceState(null, '', '#' + room);
+  $('home').style.display = 'none'; $('call').style.display = 'block';
+  $('roomLbl').textContent = 'Room ' + room;
+  showWait(true);
+  try { await getCam(); }
+  catch (e) { status('Camera blocked.', 'Allow camera access for this site, then reload. The page must be opened over https.'); return; }
+  connect();
+}
+
+function leave(){
+  clearTimeout(retry);
+  if (call) call.close(); call = null;
+  if (peer) peer.destroy(); peer = null;
+  if (stream) stream.getTracks().forEach(t => t.stop()); stream = null;
+  $('remote').srcObject = null;
+  history.replaceState(null, '', location.pathname);
+  $('call').style.display = 'none'; $('home').style.display = 'grid';
+}
+
+$('startBtn').onclick = () => enter(newCode());
+$('joinForm').onsubmit = e => { e.preventDefault(); enter($('code').value); };
+$('leaveBtn').onclick = leave;
+$('copyBtn').onclick = async () => {
+  try {
+    if (navigator.share) await navigator.share({ title:'Peek Room', url:link() });
+    else { await navigator.clipboard.writeText(link()); $('copyBtn').textContent = 'Copied'; setTimeout(() => $('copyBtn').textContent = 'Copy link', 1500); }
+  } catch {}
+};
+$('flipBtn').onclick = async () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  try {
+    await getCam();
+    const track = stream.getVideoTracks()[0];
+    const sender = call?.peerConnection?.getSenders().find(s => s.track && s.track.kind === 'video');
+    if (sender) await sender.replaceTrack(track);
+  } catch { facing = facing === 'user' ? 'environment' : 'user'; }
+};
+window.addEventListener('beforeunload', () => { if (peer) peer.destroy(); });
+
+if (!window.Peer) $('homeMsg').textContent = 'Could not load the connection library. Check your internet and reload.';
+else if (location.hash.length > 1) enter(location.hash.slice(1));
+}
+</script>
+</body>
+</html>
